@@ -1,0 +1,5 @@
+psutil
+google-genai
+PySide6
+pillow
+pywin32

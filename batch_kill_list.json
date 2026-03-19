@@ -1,0 +1,212 @@
+import os
+import sqlite3
+import json
+import concurrent.futures
+from google import genai
+from google.genai import types
+
+DB_PATH = "process_cache.db"
+MODEL_ID = "gemini-3.1-flash-lite-preview"
+CONFIG_PATH = "config.json"
+
+API_KEY = ""
+
+def load_api_key():
+    global API_KEY
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r") as f:
+                config = json.load(f)
+                API_KEY = config.get("api_key", "")
+        except:
+            pass
+    if not API_KEY:
+        API_KEY = os.environ.get("GEMINI_API_KEY", "")
+
+load_api_key()
+
+def set_api_key(key):
+    global API_KEY
+    API_KEY = key
+    try:
+        with open(CONFIG_PATH, "w") as f:
+            json.dump({"api_key": key}, f)
+    except:
+        pass
+
+def verify_api_key(key):
+    try:
+        client = genai.Client(api_key=key)
+        response = client.models.generate_content(
+            model=MODEL_ID,
+            contents="Say 'OK'",
+        )
+        if response.text:
+            return True, ""
+        return False, "Failed to get a response from Gemini."
+    except Exception as e:
+        print(f"API Key Verification Failed: {e}")
+        return False, str(e)
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS process_cache (
+            process_name TEXT PRIMARY KEY,
+            description TEXT,
+            safety_category TEXT
+        )
+    ''')
+    conn.commit()
+    conn.close()
+
+def get_cached_analysis(process_names):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    results = {}
+    if not process_names:
+        return results
+
+    placeholders = ','.join(['?'] * len(process_names))
+    query = f"SELECT process_name, description, safety_category FROM process_cache WHERE process_name IN ({placeholders})"
+    
+    # Needs to be lowercase for matching
+    lower_names = [p.lower() for p in process_names]
+    cursor.execute(query, lower_names)
+    
+    for row in cursor.fetchall():
+        results[row[0].lower()] = {
+            "description": row[1],
+            "safety_category": row[2] # Green, Yellow, Red
+        }
+        
+    conn.close()
+    return results
+
+def save_to_cache(analyses):
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    
+    for process_name, data in analyses.items():
+        cursor.execute('''
+            INSERT OR REPLACE INTO process_cache (process_name, description, safety_category)
+            VALUES (?, ?, ?)
+        ''', (process_name.lower(), data["description"], data["safety_category"]))
+        
+    conn.commit()
+    conn.close()
+
+def analyze_processes(process_names):
+    """
+    Takes a list of process names.
+    Returns a dict mapping process_name -> {"description": "...", "safety_category": "Green|Yellow|Red"}
+    """
+    init_db()
+    
+    # 1. Check cache
+    cached_results = get_cached_analysis(process_names)
+    
+    # 2. Identify unknown processes
+    unknown_processes = [p for p in process_names if p.lower() not in cached_results]
+    
+    if not unknown_processes:
+        return cached_results
+        
+    if not API_KEY:
+        # Fallback if no API key; do not cache this so it tries again later
+        temp_results = dict(cached_results)
+        for p in unknown_processes:
+            temp_results[p.lower()] = {
+                "description": "API Key missing. Click 'Set API Key' to enable AI analysis.",
+                "safety_category": "Yellow"
+            }
+        return temp_results
+
+    # Function to process one chunk
+    def process_chunk(chunk):
+        try:
+            client = genai.Client(api_key=API_KEY)
+            
+            prompt = f"""
+            Analyze the following Windows executable processes. 
+            For each, provide:
+            1. A 10-word "normie" (non-technical user) description explaining what it is.
+            2. A safety category: "Green" (Essential/Safe), "Yellow" (Optional/Background), or "Red" (Bloat/Unnecessary).
+            
+            Return the result ONLY as a raw JSON object where keys are the exact process names provided, and values are objects with "description" and "safety_category" keys.
+            Do not include ```json or any markdown blocks.
+            
+            Processes to analyze: {json.dumps(chunk)}
+            """
+            
+            response = client.models.generate_content(
+                model=MODEL_ID,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                )
+            )
+            
+            # clean response text just in case
+            text = response.text.strip()
+            if text.startswith('```json'): text = text[7:]
+            if text.startswith('```'): text = text[3:]
+            if text.endswith('```'): text = text[:-3]
+            
+            new_analyses = json.loads(text.strip())
+            
+            standardized = {}
+            for target_p in chunk:
+                found = False
+                for k, v in new_analyses.items():
+                    if k.lower() == target_p.lower():
+                        cat = v.get("safety_category", "Yellow")
+                        if cat not in ["Green", "Yellow", "Red"]:
+                            cat = "Yellow"
+                        standardized[target_p.lower()] = {
+                            "description": str(v.get("description", "Unknown"))[:150],
+                            "safety_category": cat
+                        }
+                        found = True
+                        break
+                if not found:
+                    standardized[target_p.lower()] = {
+                        "description": "Unknown process.",
+                        "safety_category": "Yellow"
+                    }
+            return standardized, ""
+        except Exception as e:
+            print(f"Chunk error: {e}")
+            return {}, str(e)
+
+    # Split into chunks to prevent timeouts and run them via threads
+    chunk_size = 20
+    chunks = [unknown_processes[i:i + chunk_size] for i in range(0, len(unknown_processes), chunk_size)]
+    
+    all_standardized = {}
+    chunk_errors = ""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        results = executor.map(process_chunk, chunks)
+        for res, err in results:
+            all_standardized.update(res)
+            if err and not chunk_errors:
+                chunk_errors = err
+            
+    # Save successes
+    if all_standardized:
+        save_to_cache(all_standardized)
+        cached_results.update(all_standardized)
+        
+    # Fill in failures for anything that didn't pass so UI can show them
+    temp_results = dict(cached_results)
+    for p in unknown_processes:
+        if p.lower() not in all_standardized:
+            display_err = f"API Error: {chunk_errors}" if chunk_errors else "AI analysis error or timeout. Check API key & connection."
+            temp_results[p.lower()] = {
+                "description": display_err,
+                "safety_category": "Yellow"
+            }
+            
+    return temp_results
